@@ -1,6 +1,5 @@
-# Whats_next.io
-
 AI-powered Game Discovery Platform
-- Engineered a full-stack end-to-end content-based game recommendation engine for 88,000 games, utilizing vector embeddings,
-FAISS ANN search, and a localised LLM-based RAG chatbot.
-- Deployed secured JWT-authenticated backend with password hashing, integrated with an interactive Next.js frontend.
+
+- Engineered a game recommendation backend for 90k games using vector embeddings and caching for frequent queries, reducing redundant computation and maintaining sub-100ms query latency.
+- Containerized the backend with Docker and deployed it on AWS, enabling consistent deployment across environments.
+- Built a JWT-authenticated API layer with rate limiting, integrating a localized LLM-based RAG chatbot connected to a Next.js frontend.
