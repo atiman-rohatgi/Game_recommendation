@@ -1,7 +1,7 @@
 # backend/app/security.py
 import os
+import bcrypt
 from dotenv import load_dotenv
-from passlib.context import CryptContext
 from jose import JWTError, jwt
 from datetime import datetime, timedelta, timezone
 # --- NEW IMPORTS ---
@@ -12,9 +12,6 @@ from . import crud, models, database
 
 # Load environment variables from .env file
 load_dotenv()
-
-# --- Configuration for Password Hashing ---
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 # --- Configuration for JWT Tokens ---
 SECRET_KEY = os.getenv("SECRET_KEY")
@@ -29,11 +26,11 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 
 def verify_password(plain_password, hashed_password):
     """Verifies a plain password against a hashed one."""
-    return pwd_context.verify(plain_password, hashed_password)
+    return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
 
 def hash_password(password):
     """Hashes a plain password."""
-    return pwd_context.hash(password)
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 def create_access_token(data: dict):
     """Creates a new JWT access token."""

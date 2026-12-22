@@ -4,7 +4,7 @@ from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 
 # Replace 'YourUsername' with your actual macOS username
-DATABASE_URL = "postgresql://atimanr@localhost/game_recommender_db"
+DATABASE_URL = "postgresql+psycopg2://atimanr@localhost/game_recommender_db"
 
 engine = create_engine(DATABASE_URL)
 

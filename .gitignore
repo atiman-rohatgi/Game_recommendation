@@ -1,0 +1,47 @@
+# Whats_next.io - root .gitignore
+# The frontend has its own: frontend/frontend/.gitignore
+# Keep this updated whenever a new generated/local/secret file type shows up.
+
+# --- Secrets ---
+.env
+.env.*
+*.pem
+
+# --- Local toolchain & services (Python, Postgres, Ollama, caches) ---
+.local/
+
+# --- Python ---
+backend/.venv/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# --- Node (in case anything runs outside frontend/frontend) ---
+node_modules/
+.next/
+
+# --- Large data & ML artifacts (GitHub rejects files > 100 MB) ---
+# Regenerate from the notebooks or share separately.
+backend/saved_artifacts/
+backend/db/
+the_engine/db/
+the_engine/*.npy
+the_engine/*.index
+the_engine/*.csv
+datasets/**/*.csv
+
+# --- Logs ---
+*.log
+
+# --- OS / editor ---
+.DS_Store
+.vscode/
+.idea/
+
+# --- Claude Code local settings ---
+.claude/settings.local.json
+
+# --- Private notes (interview prep) ---
+documentation/

@@ -1,0 +1,371 @@
+from fastapi import FastAPI, HTTPException, Depends, Body
+from pydantic import BaseModel, Field
+from contextlib import asynccontextmanager
+import numpy as np
+import pandas as pd
+import faiss
+import os
+from dotenv import load_dotenv
+from sentence_transformers import SentenceTransformer
+import chromadb
+import re
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
+from fastapi.security import OAuth2PasswordRequestForm
+from . import crud, models, schemas, security, database
+import requests
+
+
+# --- 1. Pydantic Models ---
+class UserInput(BaseModel):
+    game_titles: list[str] = Field(..., example=["Red Dead Redemption 2", "The Witcher 3: Wild Hunt"])
+    ratings: list[int] = Field(..., example=[10, 10])
+
+class PlatformInfo(BaseModel):
+    windows: bool
+    mac: bool
+    linux: bool
+    ps4: bool
+    ps5: bool
+    xbox: bool
+
+class RecommendedGame(BaseModel):
+    name: str
+    platforms: PlatformInfo
+
+class RecommendationResponse(BaseModel):
+    recommendations: list[RecommendedGame]
+
+class ChatInput(BaseModel):
+    query: str = Field(..., example="What is the game [Ready or Not] about?")
+
+class ChatResponse(BaseModel):
+    answer: str
+
+class SearchResponse(BaseModel):
+    results: list[str]
+
+# --- 2. Global Object ---
+ml_models = {}
+
+# --- 3. Lifespan ---
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    print("INFO:     Loading all machine learning artifacts...")
+    try:
+        # Load FAISS index
+        ml_models["faiss_index"] = faiss.read_index("saved_artifacts/games_index.index")
+        ml_models["vectors"] = np.load("saved_artifacts/final_production_vectors.npy")
+
+        # Load game metadata
+        df_games = pd.read_csv("saved_artifacts/df_games.csv")
+        df_games['name_cleaned'] = df_games['name'].str.lower().str.strip().str.replace(r'\s+', ' ', regex=True)
+        ml_models["df_games"] = df_games
+        ml_models["title_to_index"] = pd.Series(df_games.index, index=df_games['name_cleaned'])
+
+        # Load embedding model (needed for semantic search)
+        ml_models["embedding_model"] = SentenceTransformer('all-MiniLM-L6-v2')
+
+        # Load Chroma collection
+        load_dotenv()
+        db_client = chromadb.PersistentClient(path="db/chroma_db")
+        ml_models["game_collection"] = db_client.get_collection(name="games")
+
+        # Per-user profiles (kept so feedback can still work, but /recommend now rebuilds when input provided)
+        ml_models["user_profiles"] = {}
+
+        print("INFO:     All artifacts loaded successfully.")
+    except Exception as e:
+        print(f"CRITICAL ERROR: Could not load model files. {e}")
+        raise   # <-- re-raise so you see what failed
+    yield
+    ml_models.clear()
+    print("INFO:     Cleaned up ML models.")
+
+# --- 4. App Instance ---
+app = FastAPI(lifespan=lifespan, title="Game Discovery API")
+
+# --- CORS ---
+origins = ["http://localhost:3000"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# --- 5. Recommendation Logic ---
+def get_recommendations_from_vector(query_vector, k=5, exclude_titles=None):
+    index = ml_models["faiss_index"]
+    df = ml_models["df_games"]
+    if hasattr(index, 'nprobe'):
+        index.nprobe = 10
+    distances, indices = index.search(query_vector, k + (len(exclude_titles) if exclude_titles else 0))
+    
+    recs = []
+    exclude_titles = set(exclude_titles or [])
+    for idx in indices[0]:
+        game_data = df.iloc[idx]
+        if game_data['name_cleaned'] not in exclude_titles:
+            recs.append({
+                "name": game_data['name'],
+                "platforms": {
+                    "windows": bool(game_data['windows']),
+                    "mac": bool(game_data['mac']),
+                    "linux": bool(game_data['linux']),
+                    "ps4": bool(game_data['ps4']),
+                    "ps5": bool(game_data['ps5']),
+                    "xbox": bool(game_data['xbox']),
+                }
+            })
+        if len(recs) >= k:
+            break
+    return recs
+
+# --- 6. RAG Chatbot ---
+# Each rag_document is: metadata header -> short summary -> long store-page text.
+# Trimming from the end keeps the facts answers depend on while cutting prompt size
+# (prompt reading time dominates phi3 latency). Limits are in characters.
+DOC_CHAR_LIMIT_SEMANTIC = 1500   # 5 docs -> ~2k tokens; median doc (~1.5k chars) kept whole
+DOC_CHAR_LIMIT_DIRECT = 4000     # single named game -> keep ~95% of docs whole
+
+OLLAMA_URL = "http://localhost:11434/api/chat"
+# phi3 sometimes skips its end-of-turn token and starts inventing a new "task"
+# ("## Your task:", "You are a ..."). These phrases end generation when that happens.
+DERAIL_MARKERS = ["## ", "<|endoftext|>", "Your task", "Question:", "QUESTION:",
+                  "Instruction:", "CONTEXT:", "\n\n\n"]
+OLLAMA_OPTIONS = {
+    "num_predict": 200,   # hard cap on answer length (~3-4 sentences); prevents runaway generations
+    "temperature": 0.2,   # low randomness -> sticks closer to the provided context
+    "num_ctx": 4096,
+    # Passing "stop" replaces the model's defaults, so re-include phi3's own turn markers.
+    "stop": ["<|end|>", "<|user|>", "<|assistant|>"] + DERAIL_MARKERS,
+}
+OLLAMA_TIMEOUT = (5, 120)  # (connect, read) seconds
+MAX_ANSWER_SENTENCES = 3
+
+SYSTEM_PROMPT = (
+    "You are a concise video game expert. Answer the user's question using ONLY the game "
+    "information they provide. If that information does not contain the answer, reply exactly: "
+    "\"I'm sorry, I don't have that information in my database.\" "
+    "Answer in at most 3 short sentences. Do not speculate and do not add anything after the answer."
+)
+
+
+def clean_answer(text: str) -> str:
+    """Remove any derailed continuation and keep at most MAX_ANSWER_SENTENCES complete sentences."""
+    for marker in DERAIL_MARKERS:
+        pos = text.find(marker)
+        if pos > 0:
+            text = text[:pos]
+    text = text.strip()
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    # Drop a trailing fragment (cut off by num_predict) if we have at least one full sentence.
+    if len(sentences) > 1 and not sentences[-1].rstrip().endswith(('.', '!', '?', '"')):
+        sentences = sentences[:-1]
+    return " ".join(sentences[:MAX_ANSWER_SENTENCES]).strip()
+
+
+def trim_document(doc: str, limit: int) -> str:
+    """Cut a document to `limit` chars, ending on a sentence boundary when possible."""
+    if len(doc) <= limit:
+        return doc
+    cut = doc[:limit]
+    end = cut.rfind(". ")
+    if end > limit * 0.6:
+        cut = cut[: end + 1]
+    return cut + " ..."
+
+
+def retrieve_context(query, n_results=5):
+    df = ml_models["df_games"]
+    embedding_model = ml_models["embedding_model"]
+    game_collection = ml_models["game_collection"]
+    bracketed_titles = re.findall(r'\[(.*?)\]', query)
+    if bracketed_titles:
+        print(f"INFO: Found specific title queries for: {bracketed_titles}")
+        all_docs = []
+        for title in bracketed_titles:
+            cleaned_title = title.lower().strip()
+            game_match = df[df['name_cleaned'] == cleaned_title]
+            if not game_match.empty:
+                doc = game_match.iloc[0]['rag_document']
+                if isinstance(doc, str) and doc.strip():
+                    all_docs.append(trim_document(doc, DOC_CHAR_LIMIT_DIRECT))
+        return all_docs
+    else:
+        print("INFO: No specific title found. Using semantic search.")
+        query_embedding = embedding_model.encode([query])
+        results = game_collection.query(
+            query_embeddings=query_embedding,
+            n_results=n_results
+        )
+        return [trim_document(d, DOC_CHAR_LIMIT_SEMANTIC) for d in results['documents'][0]]
+
+def generate_answer(query, context, model="phi3"):
+    """
+    Generates an answer using a local Ollama LLM.
+    """
+    if not context:
+        return "I'm sorry, I couldn't find any information about that in my database."
+
+    context_str = "\n---\n".join(context)
+    user_message = f"Game information:\n{context_str}\n\nQuestion: {query}"
+
+    try:
+        response = requests.post(
+            OLLAMA_URL,
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_message},
+                ],
+                "stream": False,
+                "options": OLLAMA_OPTIONS,
+                "keep_alive": "15m",  # keep phi3 loaded between questions (avoids reload delay)
+            },
+            timeout=OLLAMA_TIMEOUT,
+        )
+        response.raise_for_status()
+        answer = clean_answer(response.json()["message"]["content"])
+        return answer or "I'm sorry, I don't have that information in my database."
+    except requests.exceptions.Timeout:
+        print("Error querying Ollama: request timed out")
+        return "Sorry, the AI assistant took too long to respond. Please try again."
+    except Exception as e:
+        print(f"Error querying Ollama: {e}")
+        return "I'm sorry, an error occurred while generating the response."
+
+# --- 7. API Endpoints ---
+@app.get("/search", response_model=SearchResponse)
+def search_games(q: str):
+    df = ml_models["df_games"]
+    matches = df[df['name_cleaned'].str.contains(q, case=False, na=False)]
+    return {"results": matches.head(10)['name'].tolist()}
+
+@app.post("/register", response_model=schemas.User)
+def register_user(user: schemas.UserCreate, db: Session = Depends(database.get_db)):
+    db_user = crud.get_user_by_username(db, username=user.username)
+    if db_user:
+        raise HTTPException(status_code=400, detail="Username already registered")
+    return crud.create_user(db=db, user=user)
+
+@app.post("/login", response_model=schemas.Token)
+def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(database.get_db)):
+    user = crud.get_user_by_username(db, username=form_data.username)
+    if not user or not security.verify_password(form_data.password, user.hashed_pw):
+        raise HTTPException(status_code=401, detail="Incorrect username or password", headers={"WWW-Authenticate": "Bearer"})
+    access_token = security.create_access_token(data={"sub": user.username})
+    return {"access_token": access_token, "token_type": "bearer"}
+
+# --- UPDATED: Recommend to ALWAYS rebuild when selections are provided ---
+@app.post("/recommend", response_model=RecommendationResponse)
+def recommend_games_endpoint(user_input: UserInput, current_user: schemas.User = Depends(security.get_current_user)):
+    user_id = current_user.id
+    vectors = ml_models["vectors"]
+    title_to_index = ml_models["title_to_index"]
+
+    # If client provided any selections, ALWAYS rebuild profile (overwriting any cached one)
+    provided_new_input = bool(user_input.game_titles) and any(t.strip() for t in user_input.game_titles)
+
+    if provided_new_input:
+        if len(user_input.game_titles) != len(user_input.ratings):
+            raise HTTPException(status_code=400, detail="Number of games and ratings must match.")
+        input_vectors = []
+        seeds = []
+        for title, rating in zip(user_input.game_titles, user_input.ratings):
+            cleaned_title = title.lower().strip()
+            if cleaned_title in title_to_index:
+                idx = title_to_index[cleaned_title]
+                # ensure scalar index if duplicates exist
+                if isinstance(idx, pd.Series):
+                    idx = idx.iloc[0]
+                input_vectors.append(vectors[int(idx)] * float(rating))
+                seeds.append(cleaned_title)
+        if not input_vectors:
+            return {"recommendations": []}
+        profile = np.mean(np.array(input_vectors, dtype="float32"), axis=0)
+        norm = np.linalg.norm(profile)
+        profile_norm = profile / (norm + 1e-8)
+
+        # Overwrite cached profile so feedback (if used) reflects the latest seeds
+        ml_models["user_profiles"][user_id] = {
+            "vector": profile_norm,
+            "seeds": seeds
+        }
+
+        query_vector = profile_norm.reshape(1, -1).astype('float32')
+        recs = get_recommendations_from_vector(query_vector, k=5, exclude_titles=seeds)
+        return {"recommendations": recs}
+
+    # If no selections were provided, only then fall back to cached profile (for true re-recommend)
+    if user_id not in ml_models["user_profiles"]:
+        raise HTTPException(status_code=400, detail="No profile exists yet. Provide games to seed recommendations.")
+    profile_data = ml_models["user_profiles"][user_id]
+    query_vector = profile_data["vector"].reshape(1, -1).astype('float32')
+    recs = get_recommendations_from_vector(query_vector, k=5, exclude_titles=profile_data["seeds"])
+    return {"recommendations": recs}
+
+# --- Feedback endpoint ---
+@app.post("/feedback")
+def feedback(game_name: str = Body(...), action: str = Body(...),
+             current_user: schemas.User = Depends(security.get_current_user)):
+    user_id = current_user.id
+    vectors = ml_models["vectors"]
+    title_to_index = ml_models["title_to_index"]
+
+    if user_id not in ml_models["user_profiles"]:
+        raise HTTPException(status_code=400, detail="No profile exists yet. Please get recommendations first.")
+
+    profile_data = ml_models["user_profiles"][user_id]
+    profile_vector = profile_data["vector"]
+
+    cleaned_name = game_name.lower().strip()
+    if cleaned_name not in title_to_index:
+        raise HTTPException(status_code=404, detail="Game not found")
+    game_vec = vectors[int(title_to_index[cleaned_name])]
+
+    α = 0.1
+    β = 0.1
+
+    if action == "like":
+        profile_vector += α * game_vec
+    elif action == "dislike":
+        profile_vector -= β * game_vec
+    else:
+        raise HTTPException(status_code=400, detail="Invalid action")
+
+    norm = np.linalg.norm(profile_vector)
+    if norm > 0:
+        profile_vector = profile_vector / norm
+
+    # Update back in storage
+    ml_models["user_profiles"][user_id]["vector"] = profile_vector
+
+    return {"message": "Feedback updated"}
+
+@app.post("/chat", response_model=ChatResponse)
+def handle_chat(chat_input: ChatInput, current_user: schemas.User = Depends(security.get_current_user)):
+    context = retrieve_context(chat_input.query)
+    answer = generate_answer(chat_input.query, context)
+    return {"answer": answer}
+
+@app.get("/game-details/{game_name}")
+def get_game_details(game_name: str):
+    df = ml_models["df_games"]
+    cleaned_name = game_name.lower().strip()
+    game_data = df[df['name_cleaned'] == cleaned_name]
+    if game_data.empty:
+        raise HTTPException(status_code=404, detail="Game not found")
+    game = game_data.iloc[0]
+    platforms = {
+        "windows": bool(game['windows']),
+        "mac": bool(game['mac']),
+        "linux": bool(game['linux']),
+        "ps4": bool(game['ps4']),
+        "ps5": bool(game['ps5']),
+        "xbox": bool(game['xbox']),
+    }
+    return {"platforms": platforms}

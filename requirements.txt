@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+numpy>=1.26,<2
+pandas
+faiss-cpu
+python-dotenv
+sentence-transformers
+chromadb
+sqlalchemy
+psycopg2-binary
+requests
+passlib[bcrypt]
+python-jose[cryptography]
+pydantic
+python-multipart

@@ -6,7 +6,7 @@ import { useAuthStore } from '../store/authStore';
 import apiClient from '../services/apiClient';
 import Chatbot from '../components/Chatbot';
 
-// --- UPDATED: New interfaces for more detailed game data ---
+// --- Interfaces for State Management ---
 interface PlatformInfo {
   windows: boolean;
   mac: boolean;
@@ -19,7 +19,17 @@ interface PlatformInfo {
 interface Game {
   name: string;
   rating: number;
-  platforms?: PlatformInfo; // Platforms are now part of the Game state
+  platforms?: PlatformInfo; 
+}
+
+interface RecommendedGame {
+  name: string;
+  platforms: PlatformInfo;
+}
+
+interface ChatMessage {
+  sender: 'user' | 'bot';
+  text: string;
 }
 
 export default function Home() {
@@ -34,13 +44,14 @@ export default function Home() {
     }
   }, [token, router]);
 
-  // State for the recommender
+  // --- State ---
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<string[]>([]);
   const [selectedGames, setSelectedGames] = useState<Game[]>([]);
-  const [recommendations, setRecommendations] = useState<string[]>([]);
+  const [recommendations, setRecommendations] = useState<RecommendedGame[]>([]);
+  const [feedback, setFeedback] = useState<{ [key: string]: 'like' | 'dislike' | null }>({});
 
-  // --- API LOGIC for Recommender ---
+  // --- API: Search Games ---
   useEffect(() => {
     if (searchQuery.length < 3 || !token) {
       setSearchResults([]);
@@ -54,25 +65,18 @@ export default function Home() {
         console.error("Error fetching search results:", error);
       }
     };
-
     const timeoutId = setTimeout(fetchGames, 300);
     return () => clearTimeout(timeoutId);
   }, [searchQuery, token]);
 
-  // --- UPDATED: handleSelectGame now fetches platform details ---
+  // --- Select Game ---
   const handleSelectGame = async (gameName: string) => {
-    // UPDATED: Increased game limit to 10
     if (selectedGames.length < 10 && !selectedGames.find(g => g.name === gameName)) {
-      // Add the game immediately for a responsive UI
       const newGame: Game = { name: gameName, rating: 5 };
       setSelectedGames(prev => [...prev, newGame]);
-      
-      // Now, fetch the platform details in the background
       try {
         const response = await apiClient.get(`/game-details/${gameName}`);
         const platforms = response.data.platforms;
-        
-        // Update the game in the list with its platform info
         setSelectedGames(prev => prev.map(g => 
           g.name === gameName ? { ...g, platforms } : g
         ));
@@ -84,10 +88,12 @@ export default function Home() {
     setSearchResults([]);
   };
 
+  // --- Remove Game ---
   const handleRemoveGame = (gameNameToRemove: string) => {
     setSelectedGames(selectedGames.filter(game => game.name !== gameNameToRemove));
   };
 
+  // --- Change Rating ---
   const handleRatingChange = (gameName: string, newRating: number) => {
     setSelectedGames(
       selectedGames.map(game => 
@@ -96,6 +102,7 @@ export default function Home() {
     );
   };
 
+  // --- Get Recommendations ---
   const handleGetRecommendations = async () => {
     if (selectedGames.length === 0) return;
     try {
@@ -105,30 +112,83 @@ export default function Home() {
       };
       const response = await apiClient.post('/recommend', payload);
       setRecommendations(response.data.recommendations);
+      setFeedback({});
     } catch (error) {
       console.error("Error fetching recommendations:", error);
     }
   };
-  
+
+  // --- Like/Dislike Feedback ---
+  const handleFeedback = async (gameName: string, userFeedback: 'like' | 'dislike') => {
+    setFeedback(prev => ({
+      ...prev,
+      [gameName]: prev[gameName] === userFeedback ? null : userFeedback
+    }));
+
+    try {
+      await apiClient.post('/feedback', {
+        game_name: gameName,
+        action: userFeedback,
+      });
+    } catch (error) {
+      console.error("Error sending feedback:", error);
+    }
+  };
+
+  // --- Re-recommend using profile ---
+  const handleReRecommend = async () => {
+    try {
+      // No need to send game_titles/ratings if profile exists in backend
+      const response = await apiClient.post('/recommend', {
+        game_titles: [],
+        ratings: []
+      });
+      setRecommendations(response.data.recommendations);
+    } catch (error) {
+      console.error("Error fetching re-recommendations:", error);
+    }
+  };
+
+  // --- Chatbot ---
+  const [isChatOpen, setIsChatOpen] = useState(false);
+  const [chatQuery, setChatQuery] = useState('');
+  const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
+  const handleChatSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chatQuery) return;
+    const userMessage: ChatMessage = { sender: 'user', text: chatQuery };
+    const newChatHistory = [...chatHistory, userMessage];
+    setChatHistory(newChatHistory);
+    try {
+      const response = await apiClient.post('/chat', { query: chatQuery });
+      const botMessage: ChatMessage = { sender: 'bot', text: response.data.answer };
+      setChatHistory([...newChatHistory, botMessage]);
+    } catch (error) {
+      console.error("Error fetching chat response:", error);
+    }
+    setChatQuery('');
+  };
+
   if (token === null) {
     return <div>Loading...</div>;
   }
 
-  // --- UI (JSX) ---
+  // --- UI ---
   return (
     <main className="flex min-h-screen flex-col items-center p-8 sm:p-24 bg-[#0d1117] text-gray-200">
       <div className="z-10 w-full max-w-2xl font-mono text-sm">
         
         <div className="flex justify-between items-center w-full mb-12">
-            <h1 className="text-4xl font-bold text-white">My Game Recommendation Engine</h1>
-            <button
-                onClick={logout}
-                className="bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-4 rounded-md"
-            >
-                Logout
-            </button>
+          <h1 className="text-4xl font-bold text-white">My Game Recommendation Engine</h1>
+          <button
+            onClick={logout}
+            className="bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-4 rounded-md"
+          >
+            Logout
+          </button>
         </div>
 
+        {/* --- Search for Games --- */}
         <div className="relative mb-8">
           <h2 className="text-2xl mb-3 font-semibold text-gray-100">Search for Games You've Played</h2>
           <input
@@ -153,7 +213,7 @@ export default function Home() {
           )}
         </div>
 
-        {/* --- UPDATED: Display for Selected Games with Platform Bubbles --- */}
+        {/* --- Selected Games --- */}
         <div className="mb-8">
           <h3 className="text-xl font-semibold mb-3 text-gray-100">Your Selected Games:</h3>
           {selectedGames.length > 0 ? (
@@ -196,7 +256,8 @@ export default function Home() {
           )}
         </div>
 
-        <div className="mb-8">
+        {/* --- Get & Re-recommend --- */}
+        <div className="mb-8 space-x-4">
           <button
             onClick={handleGetRecommendations}
             className="bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-6 rounded-md disabled:bg-gray-500 disabled:cursor-not-allowed"
@@ -204,13 +265,52 @@ export default function Home() {
           >
             Get Recommendations
           </button>
+          <button
+            onClick={handleReRecommend}
+            className="bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-6 rounded-md"
+          >
+            Re-recommend
+          </button>
         </div>
 
+        {/* --- Recommendations --- */}
         <div className="w-full">
           <h2 className="text-2xl mb-3 font-semibold text-gray-100">Your Recommendations:</h2>
-          <pre className="bg-slate-800 p-4 rounded-md overflow-x-auto">
-            {recommendations.length > 0 ? JSON.stringify(recommendations, null, 2) : "Select games and click the button to get recommendations."}
-          </pre>
+          {recommendations.length > 0 ? (
+            <ul className="space-y-3">
+              {recommendations.map((game) => (
+                <li key={game.name} className="bg-slate-800 text-white p-4 rounded-md">
+                  <div className="flex justify-between items-center">
+                    <span className="font-medium text-lg">{game.name}</span>
+                    <div className="flex items-center space-x-2">
+                      <button 
+                        onClick={() => handleFeedback(game.name, 'like')}
+                        className={`font-bold w-10 h-10 rounded-full flex items-center justify-center transition-colors ${feedback[game.name] === 'like' ? 'bg-green-500' : 'bg-slate-700 hover:bg-slate-600'}`}
+                      >
+                        👍
+                      </button>
+                      <button 
+                        onClick={() => handleFeedback(game.name, 'dislike')}
+                        className={`font-bold w-10 h-10 rounded-full flex items-center justify-center transition-colors ${feedback[game.name] === 'dislike' ? 'bg-red-500' : 'bg-slate-700 hover:bg-slate-600'}`}
+                      >
+                        👎
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex items-center space-x-2 mt-3 flex-wrap">
+                    {game.platforms?.windows && <span className="bg-blue-500 text-white text-xs font-semibold mt-1 px-2 py-1 rounded-full">Windows</span>}
+                    {game.platforms?.mac && <span className="bg-gray-500 text-white text-xs font-semibold mt-1 px-2 py-1 rounded-full">Mac</span>}
+                    {game.platforms?.linux && <span className="bg-yellow-500 text-black text-xs font-semibold mt-1 px-2 py-1 rounded-full">Linux</span>}
+                    {game.platforms?.ps5 && <span className="bg-indigo-500 text-white text-xs font-semibold mt-1 px-2 py-1 rounded-full">PS5</span>}
+                    {game.platforms?.ps4 && <span className="bg-indigo-400 text-white text-xs font-semibold mt-1 px-2 py-1 rounded-full">PS4</span>}
+                    {game.platforms?.xbox && <span className="bg-green-500 text-white text-xs font-semibold mt-1 px-2 py-1 rounded-full">Xbox</span>}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-gray-400">Select games and click the button to get recommendations.</p>
+          )}
         </div>
       </div>
       
