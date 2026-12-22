@@ -37,7 +37,7 @@ case "${1:-}" in
     exec .venv/bin/uvicorn app.main:app --reload --port 8000
     ;;
   frontend)
-    cd "$ROOT/frontend/frontend"
+    cd "$ROOT/frontend"
     exec npm run dev
     ;;
   *)

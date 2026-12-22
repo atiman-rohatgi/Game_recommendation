@@ -1,5 +1,5 @@
 # Whats_next.io - root .gitignore
-# The frontend has its own: frontend/frontend/.gitignore
+# The frontend has its own: frontend/.gitignore
 # Keep this updated whenever a new generated/local/secret file type shows up.
 
 # --- Secrets ---
@@ -18,7 +18,7 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 
-# --- Node (in case anything runs outside frontend/frontend) ---
+# --- Node (in case anything runs outside frontend) ---
 node_modules/
 .next/
 
