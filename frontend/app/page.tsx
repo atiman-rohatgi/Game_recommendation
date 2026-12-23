@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
+import axios from 'axios';
 import { useAuthStore } from '../store/authStore';
 import apiClient from '../services/apiClient';
 import Chatbot from '../components/Chatbot';
@@ -49,6 +50,7 @@ export default function Home() {
   const [searchResults, setSearchResults] = useState<string[]>([]);
   const [selectedGames, setSelectedGames] = useState<Game[]>([]);
   const [recommendations, setRecommendations] = useState<RecommendedGame[]>([]);
+  const [recommendError, setRecommendError] = useState('');
   const [feedback, setFeedback] = useState<{ [key: string]: 'like' | 'dislike' | null }>({});
 
   // --- API: Search Games ---
@@ -72,7 +74,7 @@ export default function Home() {
   // --- Select Game ---
   const handleSelectGame = async (gameName: string) => {
     if (selectedGames.length < 10 && !selectedGames.find(g => g.name === gameName)) {
-      const newGame: Game = { name: gameName, rating: 5 };
+      const newGame: Game = { name: gameName, rating: 7 };
       setSelectedGames(prev => [...prev, newGame]);
       try {
         const response = await apiClient.get(`/game-details/${gameName}`);
@@ -113,7 +115,12 @@ export default function Home() {
       const response = await apiClient.post('/recommend', payload);
       setRecommendations(response.data.recommendations);
       setFeedback({});
+      setRecommendError('');
     } catch (error) {
+      if (axios.isAxiosError(error) && error.response?.status === 400) {
+        setRecommendError(error.response.data.detail);
+        return;
+      }
       console.error("Error fetching recommendations:", error);
     }
   };
@@ -144,6 +151,7 @@ export default function Home() {
         ratings: []
       });
       setRecommendations(response.data.recommendations);
+      setRecommendError('');
     } catch (error) {
       console.error("Error fetching re-recommendations:", error);
     }
@@ -271,6 +279,7 @@ export default function Home() {
           >
             Re-recommend
           </button>
+          {recommendError && <p role="alert" className="mt-3 text-red-400">{recommendError}</p>}
         </div>
 
         {/* --- Recommendations --- */}

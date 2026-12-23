@@ -1,0 +1,201 @@
+# Project journal
+
+A record of what we found, what we decided and why, including the things we chose not to do.
+
+**How to use this file (people and AI agents)**
+
+- Read it before changing the project, so settled decisions aren't reopened by accident.
+- Add an entry whenever something is decided, changed, rejected or postponed.
+- Don't rewrite old decisions. If one changes, update its status and add a new dated entry to the log.
+- This file is in a public repo: no secrets or private information.
+
+**Statuses:** `Approved` (agreed, not built) · `Done` · `Not now` (postponed) · `Open` (not decided)
+
+## Current status
+
+| ID | Item | Status |
+| --- | --- | --- |
+| E1 | Popularity drowns out what a game is about | Done |
+| E2 | Some games use another game's vector | Done |
+| E3 | Low ratings still count as likes | Done |
+| E4 | The evaluation script grades the engine against itself | Not now |
+| E5 | Learn from players' likes (hybrid recommender) | Not now |
+| E6 | Get review data covering more games | Not now |
+| E7 | Games are looked up by name instead of ID | Not now |
+| E8 | Strong dislikes can outweigh a mild like | Not now |
+| E9 | Reloading the page sends users to login | Not now |
+| E10 | Tags count too little, publisher and text too much | Approved |
+
+E1 to E3 were built on 2026-12-22. Their entries below describe the engine as it was before the repair. Building anything else starts only when the owner says so.
+
+## Engine findings
+
+Background: the engine doesn't learn from players. Each game is turned into a vector (a list of numbers) from its description, tags, publisher and stats. The app averages the vectors of the games a user picks, weighted by rating, and returns the nearest games.
+
+### E1. Popularity drowns out what a game is about
+
+**Status:** Done (2026-12-22)
+
+- **Problem:** reviews per year goes into the vector without log scaling. A few huge games have extreme values, up to 150 standard deviations above average.
+- **Evidence:** for the 100 most-reviewed games, the three stats (age, reviews per year, quality score) typically make up about 88% of the vector before compression. Stardew Valley's nearest games are Rust, Dota 2 and Cyberpunk 2077.
+- **Planned fix:** log-scale the review counts and cut the stats' weight from 1.0 to 0.3. In a trial, Stardew Valley's nearest games became Sun Haven, Littlewood and Farm Together 2.
+- **Caution:** the trial scored 12.4% against 11.7% today on the test described below. That gap is within the margin of error, so the gain is visible in examples but not proven by the score.
+- **Where:** `the_engine/engine_testing.ipynb`, the vector creation cell.
+
+### E2. Some games use another game's vector
+
+**Status:** Done (2026-12-22)
+
+- **Problem:** the app matches games to vectors by row number. There are 88,886 vectors but only 88,884 games.
+- **Cause:** two games with blank names (Steam app IDs 1034230 and 1467600) were in the list when the vectors were made. `the_engine/llm.ipynb` later removed them from the game list, but their vectors stayed. Every game after them is therefore off by one row, then by two.
+- **Evidence:** re-encoding game descriptions and comparing them with the stored vectors showed the shift starting at row 66,265 and growing at row 80,160.
+- **Example:** "Symphony of Stars" uses the vector of "Tear of Titans".
+- **Impact:** 22,619 games, about 25% of the catalog. All of them have zero recorded reviews, so well-known games are not affected and most users would rarely notice.
+- **Planned fix:** remove the two leftover rows and rebuild the index so everything lines up. The backend will refuse to start if the number of games, vectors and index entries differ.
+
+### E3. Low ratings still count as likes
+
+**Status:** Done (2026-12-22)
+
+- **Problem:** ratings from 1 to 10 are used as positive weights. A 1/10 still pulls recommendations towards that game, only less strongly. If a user picks a single game, the rating has no effect at all.
+- **Evidence:** the `/recommend` code in `backend/app/main.py` multiplies each vector by its rating, averages them and normalizes the result.
+- **Planned fix:** 5 is neutral, 6 to 10 pull towards similar games, and 1 to 4 push away at half strength. The slider starts at 7 instead of 5, so a game added without touching the slider counts as a mild like. If no game is rated above 5, the app asks for one instead of recommending.
+- **Why half strength:** "not like this" is a vague signal, and pushing hard can lead to unrelated games.
+
+### E4. The evaluation script grades the engine against itself
+
+**Status:** Not now (owner's decision, 2026-12-22)
+
+- **Problem:** `backend/app/evaluation.py` treats a game's nearest neighbours as the user's "likes", using the same vectors it is testing. The scores don't show whether real players would like the results.
+- **Consequence of waiting:** don't quote that script's scores as proof of quality. The effect of E1 to E3 will be judged mainly by looking at examples.
+
+### E5. Learn from players' likes (hybrid recommender)
+
+**Status:** Not now (owner's decision, 2026-12-22)
+
+- **Idea:** add "people who liked this also liked that" where there is player data, and keep using vectors for everything else.
+- **Evidence:** the strongest result in the test below. A simple 50/50 blend scored lower than likes alone, so the mix would need tuning.
+
+### E6. Get review data covering more games
+
+**Status:** Not now (owner's decision, 2026-12-22)
+
+- **Problem:** the review data with usernames covers 242 games, and 235 of them matched the catalog of about 89,000. This limits how useful E5 can be.
+
+### E7. Games are looked up by name instead of ID
+
+**Status:** Not now (owner's decision, 2026-12-22: future repair, after E1 to E3)
+
+- **Problem:** the website and backend identify games by name, but names aren't unique. 652 games share a name with at least one other game (316 names).
+- **Cause:** the backend sends only names and platforms, never the Steam app ID, so a name is all the website can send back.
+- **Effects:** liking or disliking a game with a shared name crashes the `/feedback` request, and the like isn't saved. Picking a game with a shared name can select the wrong one.
+- **Evidence:** running the `/feedback` lookup on "home" raises a `TypeError`.
+- **Planned fix:** return app IDs from search and recommendations, send them back from the website, and look games up by ID. `df_games.csv` already has the IDs.
+- **Quick fix if needed sooner:** make `/feedback` take the first match, as `/recommend` does. This stops the crash but can still pick the wrong game.
+- **Where:** `backend/app/main.py` and `frontend/app/page.tsx`.
+
+### E8. Strong dislikes can outweigh a mild like
+
+**Status:** Not now (owner's decision, 2026-12-22: fix later)
+
+- **Problem:** a 6 pulls with weight 1, but a 1 pushes with weight 2 even at half strength. If the two games are similar, the dislike wins and the results are unrelated.
+- **Evidence:** Stardew Valley at 6 with Sun Haven at 1 returned Blackwell Unbound and House with Puzzles. With Stardew Valley at 8, the results were mostly related, with one odd one (Mafia).
+- **Possible fix:** cap the total push from dislikes so it always stays below the total pull from likes.
+
+### E9. Reloading the page sends users to login
+
+**Status:** Not now (owner's decision, 2026-12-22: fix later)
+
+- **Problem:** opening or reloading the home page redirects to the login page, even when a login token is saved in the browser.
+- **Likely cause (not confirmed):** the page checks for the token before the saved one has loaded.
+- **Where:** the first `useEffect` in `frontend/app/page.tsx`.
+
+### E10. Tags count too little, publisher and text too much
+
+**Status:** Approved (2026-12-22), not built. Build it only when the owner says so.
+
+- **Current weights:** text 2.5, publisher 2.5, tags 2.0, stats 0.3. Average share of a game's vector before compression:
+
+| Signal | All games | 1,000 most-reviewed games |
+| --- | --- | --- |
+| Text (description) | 54% | 45% |
+| Tags, genres and categories | 35% | 29% |
+| Publisher | 9% | 15% |
+| Stats (age, reviews per year, quality score) | 2% | 10% |
+
+- **Proposed fix:** publisher 1.0 and text 1.5, with tags and stats unchanged. This means changing two numbers in `scripts/build_vectors.py` and rebuilding (about 30 seconds). The text embeddings are reused.
+- **Evidence:** 18.9% against 18.2% now in the second test below. The gain is 0.7 points, give or take 0.3. RimWorld's nearest games gain Oxygen Not Included, Factorio and Surviving Mars.
+- **Publisher signal is weak:** 77% of games have none, because only the 500 commonest words are kept. Some of those words are "ltd", "inc" and "llc", so unrelated companies can look alike. Matching exact publisher names instead made no measurable difference.
+- **Tried without a clear gain:** matching each liked game separately instead of averaging, and favouring popular games.
+
+### How these were found
+
+1. Read the notebooks that build the vectors and the backend code that uses them.
+2. Compared the number of vectors with the number of games, then traced the mismatch.
+3. Measured how much of each vector comes from stats rather than content.
+4. Looked at the nearest games for well-known titles.
+5. Ran a one-off test on `datasets/review datasets/steam_game_reviews.csv` (about 990,000 reviews): hide one liked game for each of 4,000 players, then check whether it is ranked in the top 10 of 235 games.
+
+| Method | Found the hidden game |
+| --- | --- |
+| Random | 4.5% |
+| Most popular | 8.7% |
+| Current engine | 11.7% |
+| E1 trial | 12.4% |
+| Tags only | 13.1% |
+| 50/50 blend | 18.1% |
+| Learned from players' likes | 20.4% |
+
+The margin of error is about 1 percentage point. Common usernames can mix several people together. The test script was temporary and is not in the repo.
+
+**Second test (2026-12-22, after E1 to E3):** same data and the same idea, with 22,964 test players. Weights were chosen on a separate group of players. These scores can't be compared with the first table because the players differ. The margin of error is about 0.5 points.
+
+| Method | Found the hidden game |
+| --- | --- |
+| Random | 4.2% |
+| Most popular | 10.4% |
+| Only publisher | 8.4% |
+| Only stats | 10.4% |
+| Only tags | 13.8% |
+| Only text | 14.4% |
+| Engine before E1 to E3 | 15.4% |
+| Engine now | 18.2% |
+| Engine with E10 weights | 18.9% |
+| Learned from players' likes | 23.2% |
+| Players' likes blended with the current engine (70/30) | 23.4% |
+
+This confirms that the E1 and E2 rebuild improved the results, which the first test could not show. It only covers 235 mostly popular games, so it says little about the rest of the catalog.
+
+## Decision log
+
+### 2026-12-22
+
+- Approved the E10 weights (publisher 1.0, text 1.5) as a later step. They have not been applied and nothing was rebuilt.
+- Postponed collaborative filtering (E5) and the extra review data it needs (E6), because it is a big step.
+- Measured how much each signal counts and tested other weights (E10).
+- Built E1, E2 and E3:
+  - `scripts/build_vectors.py` drops embedding rows 66265 and 80161, log-scales reviews per year, weights the stats at 0.3, and rebuilds the vectors and index (about 30 seconds, 3 GB of memory). Rerun it whenever `df_games.csv` or the embeddings change. The two row numbers only apply to the current embeddings file.
+  - The backend won't start if the games, vectors and index don't match.
+  - `/recommend` uses the new rating scale and returns a 400 with a message when no recognized game is rated above 5. The website shows that message, and the slider starts at 7.
+- Checked: 163 sampled games line up with their embeddings, the backend rejects the old mismatched files, ratings behave as planned through the API and the website, and the type check passes. The tests used a stand-in user, so real login and the database were not exercised.
+- Stardew Valley's nearest games are now Farmer's Dynasty, Big Farm Story, Staxel and Littlewood.
+- To undo the rebuild, copy both files from `backups/2026-12-22/` to `backend/saved_artifacts/`. The old files are mismatched, so the backend's `check_artifacts` call must be removed too.
+- Found E8 and E9 while testing. Postponed by the owner.
+- The owner started the build of E1, E2 and E3.
+- Found E7 while checking the code before the build. Postponed as a future repair, including the quick crash fix.
+- Approved E1, E2 and E3 for repair. Building has not started.
+- Settled the rating scale for E3: neutral at 5, slider starts at 7, dislikes at half strength.
+- The rebuild will be one script, `scripts/build_vectors.py`, that reuses the saved text embeddings. The notebooks don't need to be rerun.
+- The current vectors and index will be copied to `backups/`, which git will ignore.
+- Decided to skip a scored before and after comparison. The build only gets basic checks that it works.
+- Decided not to work on E4 for now.
+- Started this journal.
+- Flattened `frontend/frontend` into `frontend` and updated `dev.sh`.
+- Rewrote the README. Left out the Docker, AWS, rate limiting, caching and response time claims because the code didn't show them.
+- Kept the default "Create Next App" browser tab title.
+
+### 2026-12-21
+
+- Merged the full Whats_next.io app into this repo and removed the older flat copies of its files.
+- Kept models, datasets, databases, local tools and private notes out of git because of size or privacy.
+- Replaced a hardcoded API key in `the_engine/llm.ipynb` with an environment variable.

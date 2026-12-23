@@ -49,6 +49,19 @@ class SearchResponse(BaseModel):
 ml_models = {}
 
 # --- 3. Lifespan ---
+def check_artifacts(df_games, vectors, index):
+    """Games, vectors and index entries are matched by row, so their counts must be equal."""
+    if not (len(df_games) == len(vectors) == index.ntotal):
+        raise RuntimeError(
+            f"Mismatched artifacts: {len(df_games)} games, {len(vectors)} vectors, "
+            f"{index.ntotal} index entries. Run scripts/build_vectors.py to rebuild them."
+        )
+    if vectors.shape[1] != index.d:
+        raise RuntimeError(
+            f"Mismatched artifacts: vectors have {vectors.shape[1]} dimensions, the index has {index.d}. "
+            "Run scripts/build_vectors.py to rebuild them."
+        )
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print("INFO:     Loading all machine learning artifacts...")
@@ -59,6 +72,7 @@ async def lifespan(app: FastAPI):
 
         # Load game metadata
         df_games = pd.read_csv("saved_artifacts/df_games.csv")
+        check_artifacts(df_games, ml_models["vectors"], ml_models["faiss_index"])
         df_games['name_cleaned'] = df_games['name'].str.lower().str.strip().str.replace(r'\s+', ' ', regex=True)
         ml_models["df_games"] = df_games
         ml_models["title_to_index"] = pd.Series(df_games.index, index=df_games['name_cleaned'])
@@ -96,6 +110,14 @@ app.add_middleware(
 )
 
 # --- 5. Recommendation Logic ---
+NEUTRAL_RATING = 5
+DISLIKE_STRENGTH = 0.5  # "not like this" is a vaguer signal than "like this"
+
+def rating_to_weight(rating):
+    """Above 5 pulls towards similar games, 5 does nothing, below 5 pushes away at half strength."""
+    weight = float(rating - NEUTRAL_RATING)
+    return weight if weight > 0 else weight * DISLIKE_STRENGTH
+
 def get_recommendations_from_vector(query_vector, k=5, exclude_titles=None):
     index = ml_models["faiss_index"]
     df = ml_models["df_games"]
@@ -275,6 +297,7 @@ def recommend_games_endpoint(user_input: UserInput, current_user: schemas.User =
             raise HTTPException(status_code=400, detail="Number of games and ratings must match.")
         input_vectors = []
         seeds = []
+        has_liked_game = False
         for title, rating in zip(user_input.game_titles, user_input.ratings):
             cleaned_title = title.lower().strip()
             if cleaned_title in title_to_index:
@@ -282,10 +305,11 @@ def recommend_games_endpoint(user_input: UserInput, current_user: schemas.User =
                 # ensure scalar index if duplicates exist
                 if isinstance(idx, pd.Series):
                     idx = idx.iloc[0]
-                input_vectors.append(vectors[int(idx)] * float(rating))
+                input_vectors.append(vectors[int(idx)] * rating_to_weight(rating))
                 seeds.append(cleaned_title)
-        if not input_vectors:
-            return {"recommendations": []}
+                has_liked_game = has_liked_game or rating > NEUTRAL_RATING
+        if not has_liked_game:
+            raise HTTPException(status_code=400, detail="Rate at least one game above 5 to get recommendations.")
         profile = np.mean(np.array(input_vectors, dtype="float32"), axis=0)
         norm = np.linalg.norm(profile)
         profile_norm = profile / (norm + 1e-8)

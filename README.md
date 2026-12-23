@@ -25,6 +25,7 @@ backend/      FastAPI app
 frontend/     Next.js app
 datasets/     Data cleaning notebooks
 the_engine/   Notebooks for embeddings, the FAISS index and RAG
+scripts/      Rebuilds the recommendation vectors and FAISS index
 dev.sh        Shortcuts for the author's local setup (needs a .local/ folder that isn't in the repo)
 ```
 
@@ -32,13 +33,19 @@ dev.sh        Shortcuts for the author's local setup (needs a .local/ folder tha
 
 You need Python 3.12, Node.js 22, PostgreSQL and, for the chat, [Ollama](https://ollama.com).
 
-**Model and data files are not in this repo** because of their size. The backend won't start without these, which are produced by the notebooks:
+**Model and data files are not in this repo** because of their size. The backend won't start without these:
 
 ```text
 backend/saved_artifacts/df_games.csv
 backend/saved_artifacts/final_production_vectors.npy
 backend/saved_artifacts/games_index.index
 backend/db/chroma_db/
+```
+
+The notebooks produce `df_games.csv`, the text embeddings and the Chroma database. The vectors and index come from a script, which you can rerun once the backend environment below is set up:
+
+```bash
+backend/.venv/bin/python scripts/build_vectors.py
 ```
 
 ### 1. Backend

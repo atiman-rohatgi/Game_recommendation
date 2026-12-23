@@ -26,6 +26,7 @@ node_modules/
 # Regenerate from the notebooks or share separately.
 backend/saved_artifacts/
 backend/db/
+backups/
 the_engine/db/
 the_engine/*.npy
 the_engine/*.index
