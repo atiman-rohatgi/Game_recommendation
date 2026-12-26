@@ -62,6 +62,7 @@ export default function Home() {
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [selectedGames, setSelectedGames] = useState<Game[]>([]);
   const [recommendations, setRecommendations] = useState<RecommendedGame[]>([]);
+  const [likedGames, setLikedGames] = useState<RecommendedGame[]>([]);
   const [recommendError, setRecommendError] = useState('');
   const [feedback, setFeedback] = useState<{ [appid: number]: 'like' | 'dislike' | null }>({});
 
@@ -126,7 +127,9 @@ export default function Home() {
       };
       const response = await apiClient.post('/recommend', payload);
       setRecommendations(response.data.recommendations);
+      // The backend starts a fresh profile here, so earlier likes no longer count
       setFeedback({});
+      setLikedGames([]);
       setRecommendError('');
     } catch (error) {
       if (axios.isAxiosError(error) && error.response?.status === 400) {
@@ -138,10 +141,15 @@ export default function Home() {
   };
 
   // --- Like/Dislike Feedback ---
-  const handleFeedback = async (appid: number, userFeedback: 'like' | 'dislike') => {
+  const handleFeedback = async (game: RecommendedGame, userFeedback: 'like' | 'dislike') => {
+    const { appid } = game;
     // Clicking the active button again removes the feedback
     const newFeedback = feedback[appid] === userFeedback ? null : userFeedback;
     setFeedback(prev => ({ ...prev, [appid]: newFeedback }));
+    setLikedGames(prev => {
+      const others = prev.filter(g => g.appid !== appid);
+      return newFeedback === 'like' ? [...others, game] : others;
+    });
 
     try {
       await apiClient.post('/feedback', {
@@ -309,13 +317,13 @@ export default function Home() {
                     <span className="font-medium text-lg">{game.name}</span>
                     <div className="flex items-center space-x-2">
                       <button 
-                        onClick={() => handleFeedback(game.appid, 'like')}
+                        onClick={() => handleFeedback(game, 'like')}
                         className={`font-bold w-10 h-10 rounded-full flex items-center justify-center transition-colors ${feedback[game.appid] === 'like' ? 'bg-green-500' : 'bg-slate-700 hover:bg-slate-600'}`}
                       >
                         👍
                       </button>
                       <button 
-                        onClick={() => handleFeedback(game.appid, 'dislike')}
+                        onClick={() => handleFeedback(game, 'dislike')}
                         className={`font-bold w-10 h-10 rounded-full flex items-center justify-center transition-colors ${feedback[game.appid] === 'dislike' ? 'bg-red-500' : 'bg-slate-700 hover:bg-slate-600'}`}
                       >
                         👎
@@ -337,6 +345,27 @@ export default function Home() {
             <p className="text-gray-400">Select games and click the button to get recommendations.</p>
           )}
         </div>
+
+        {/* --- Liked Games --- */}
+        {likedGames.length > 0 && (
+          <div className="w-full mt-8">
+            <h2 className="text-2xl mb-3 font-semibold text-gray-100">Games You Liked:</h2>
+            <ul className="space-y-2">
+              {likedGames.map((game) => (
+                <li key={game.appid} className="bg-slate-800 text-white px-4 py-3 rounded-md flex justify-between items-center">
+                  <span>{game.name}</span>
+                  <button
+                    onClick={() => handleFeedback(game, 'like')}
+                    aria-label={`Remove ${game.name} from liked games`}
+                    className="bg-slate-700 hover:bg-slate-600 text-white font-bold w-8 h-8 rounded-full flex items-center justify-center"
+                  >
+                    &times;
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </div>
       
       <Chatbot />

@@ -207,6 +207,7 @@ This confirms that the E1 and E2 rebuild improved the results, which the first t
 
 ### 2026-12-26
 
+- Added a "Games You Liked" list below the recommendations, because E12 hides liked games from Re-recommend. Removing a game from the list also removes its like. Get Recommendations clears the list, since it starts a fresh profile. Only the website changed.
 - Looked for improvements that don't use other players' data, with tests and an online search (E11 to E13).
 - The owner approved E11 and E12, postponed E13, and closed the engine work.
 - **E11:** the 1,000 most similar games are re-ranked by similarity + 0.2 x quality. In 150 random tests this gave the same top 5 as scoring every game. No rebuild was needed.
