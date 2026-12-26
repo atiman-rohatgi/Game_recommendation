@@ -33,6 +33,17 @@ A record of what we found, what we decided and why, including the things we chos
 
 E1 to E3 were built on 2026-12-22, and E7 to E12 on 2026-12-26. Their entries below describe the app as it was before each repair. Building anything else starts only when the owner says so.
 
+## Future improvements
+
+Ideas outside the engine, saved by the owner on 2026-12-26. None are approved to build. Engine ideas for later are E4, E5, E6 and E13 above.
+
+| ID | Item | Notes |
+| --- | --- | --- |
+| F1 | Profile page with saved games and ratings | Picked games and their ratings stay saved for each user until they remove them. Nothing blocks this: accounts already exist, but the database only stores users, so it needs a table for each user's games and ratings. Decide whether to save likes and dislikes on recommendations too. This would replace the current rule that a reload clears picked games. |
+| F2 | Make the app faster | Not investigated yet. Measure first to find what is slow. |
+| F3 | Improve how the website looks | Nice to have, low priority. |
+| F4 | Clean up the datasets and archive folders | `datasets/archive (2)` and `datasets/copy` look like they hold older or duplicate files. Compare them before deleting anything, because they aren't in git. |
+
 ## Engine findings
 
 Background: the engine doesn't learn from players. Each game is turned into a vector (a list of numbers) from its description, tags, publisher and stats. The app averages the vectors of the games a user picks, weighted by rating, and returns the nearest games.
@@ -207,6 +218,7 @@ This confirms that the E1 and E2 rebuild improved the results, which the first t
 
 ### 2026-12-26
 
+- Saved four ideas for later (F1 to F4). Nothing was built.
 - Added a "Games You Liked" list below the recommendations, because E12 hides liked games from Re-recommend. Removing a game from the list also removes its like. Get Recommendations clears the list, since it starts a fresh profile. Only the website changed.
 - Looked for improvements that don't use other players' data, with tests and an online search (E11 to E13).
 - The owner approved E11 and E12, postponed E13, and closed the engine work.
