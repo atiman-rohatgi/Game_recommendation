@@ -17,13 +17,23 @@ interface PlatformInfo {
   xbox: boolean;
 }
 
-interface Game {
+interface SearchResult {
+  appid: number;
   name: string;
+  year: string;
+  publisher: string;
+}
+
+interface Game {
+  appid: number;
+  name: string;
+  year: string;
   rating: number;
   platforms?: PlatformInfo; 
 }
 
 interface RecommendedGame {
+  appid: number;
   name: string;
   platforms: PlatformInfo;
 }
@@ -40,18 +50,20 @@ export default function Home() {
   const router = useRouter();
 
   useEffect(() => {
-    if (token === null) {
+    // On a reload, the first render runs before the saved token is available,
+    // so check the store itself instead of `token`.
+    if (useAuthStore.getState().token === null) {
       router.push('/login');
     }
   }, [token, router]);
 
   // --- State ---
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<string[]>([]);
+  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [selectedGames, setSelectedGames] = useState<Game[]>([]);
   const [recommendations, setRecommendations] = useState<RecommendedGame[]>([]);
   const [recommendError, setRecommendError] = useState('');
-  const [feedback, setFeedback] = useState<{ [key: string]: 'like' | 'dislike' | null }>({});
+  const [feedback, setFeedback] = useState<{ [appid: number]: 'like' | 'dislike' | null }>({});
 
   // --- API: Search Games ---
   useEffect(() => {
@@ -61,7 +73,7 @@ export default function Home() {
     }
     const fetchGames = async () => {
       try {
-        const response = await apiClient.get(`/search?q=${searchQuery}`);
+        const response = await apiClient.get('/search', { params: { q: searchQuery } });
         setSearchResults(response.data.results);
       } catch (error) {
         console.error("Error fetching search results:", error);
@@ -72,15 +84,15 @@ export default function Home() {
   }, [searchQuery, token]);
 
   // --- Select Game ---
-  const handleSelectGame = async (gameName: string) => {
-    if (selectedGames.length < 10 && !selectedGames.find(g => g.name === gameName)) {
-      const newGame: Game = { name: gameName, rating: 7 };
+  const handleSelectGame = async ({ appid, name, year }: SearchResult) => {
+    if (selectedGames.length < 10 && !selectedGames.find(g => g.appid === appid)) {
+      const newGame: Game = { appid, name, year, rating: 7 };
       setSelectedGames(prev => [...prev, newGame]);
       try {
-        const response = await apiClient.get(`/game-details/${gameName}`);
+        const response = await apiClient.get(`/game-details/${appid}`);
         const platforms = response.data.platforms;
         setSelectedGames(prev => prev.map(g => 
-          g.name === gameName ? { ...g, platforms } : g
+          g.appid === appid ? { ...g, platforms } : g
         ));
       } catch (error) {
         console.error("Error fetching game details:", error);
@@ -91,15 +103,15 @@ export default function Home() {
   };
 
   // --- Remove Game ---
-  const handleRemoveGame = (gameNameToRemove: string) => {
-    setSelectedGames(selectedGames.filter(game => game.name !== gameNameToRemove));
+  const handleRemoveGame = (appid: number) => {
+    setSelectedGames(selectedGames.filter(game => game.appid !== appid));
   };
 
   // --- Change Rating ---
-  const handleRatingChange = (gameName: string, newRating: number) => {
+  const handleRatingChange = (appid: number, newRating: number) => {
     setSelectedGames(
       selectedGames.map(game => 
-        game.name === gameName ? { ...game, rating: newRating } : game
+        game.appid === appid ? { ...game, rating: newRating } : game
       )
     );
   };
@@ -109,7 +121,7 @@ export default function Home() {
     if (selectedGames.length === 0) return;
     try {
       const payload = {
-        game_titles: selectedGames.map(g => g.name),
+        app_ids: selectedGames.map(g => g.appid),
         ratings: selectedGames.map(g => g.rating)
       };
       const response = await apiClient.post('/recommend', payload);
@@ -126,15 +138,15 @@ export default function Home() {
   };
 
   // --- Like/Dislike Feedback ---
-  const handleFeedback = async (gameName: string, userFeedback: 'like' | 'dislike') => {
+  const handleFeedback = async (appid: number, userFeedback: 'like' | 'dislike') => {
     setFeedback(prev => ({
       ...prev,
-      [gameName]: prev[gameName] === userFeedback ? null : userFeedback
+      [appid]: prev[appid] === userFeedback ? null : userFeedback
     }));
 
     try {
       await apiClient.post('/feedback', {
-        game_name: gameName,
+        app_id: appid,
         action: userFeedback,
       });
     } catch (error) {
@@ -145,9 +157,9 @@ export default function Home() {
   // --- Re-recommend using profile ---
   const handleReRecommend = async () => {
     try {
-      // No need to send game_titles/ratings if profile exists in backend
+      // No need to send app_ids/ratings if profile exists in backend
       const response = await apiClient.post('/recommend', {
-        game_titles: [],
+        app_ids: [],
         ratings: []
       });
       setRecommendations(response.data.recommendations);
@@ -208,13 +220,16 @@ export default function Home() {
           />
           {searchResults.length > 0 && (
             <ul className="absolute z-10 bg-white text-black mt-1 rounded-md w-full shadow-lg">
-              {searchResults.map((gameName) => (
+              {searchResults.map((game) => (
                 <li 
-                  key={gameName} 
+                  key={game.appid} 
                   className="p-2 hover:bg-gray-200 cursor-pointer"
-                  onClick={() => handleSelectGame(gameName)}
+                  onClick={() => handleSelectGame(game)}
                 >
-                  {gameName}
+                  {game.name}
+                  <span className="ml-2 text-xs text-gray-500">
+                    {[game.year, game.publisher].filter(Boolean).join(' · ')}
+                  </span>
                 </li>
               ))}
             </ul>
@@ -227,11 +242,13 @@ export default function Home() {
           {selectedGames.length > 0 ? (
             <ul className="space-y-3">
               {selectedGames.map((game) => (
-                <li key={game.name} className="bg-slate-800 text-white p-4 rounded-md">
+                <li key={game.appid} className="bg-slate-800 text-white p-4 rounded-md">
                   <div className="flex justify-between items-center">
-                    <span className="font-medium text-lg">{game.name}</span>
+                    <span className="font-medium text-lg">
+                      {game.name} <span className="text-sm text-gray-400">{game.year}</span>
+                    </span>
                     <button 
-                      onClick={() => handleRemoveGame(game.name)}
+                      onClick={() => handleRemoveGame(game.appid)}
                       className="bg-red-500 hover:bg-red-700 text-white font-bold w-8 h-8 rounded-full flex items-center justify-center"
                     >
                       &times;
@@ -243,7 +260,7 @@ export default function Home() {
                       min="1" 
                       max="10" 
                       value={game.rating}
-                      onChange={(e) => handleRatingChange(game.name, parseInt(e.target.value))}
+                      onChange={(e) => handleRatingChange(game.appid, parseInt(e.target.value))}
                       className="cursor-pointer w-full"
                     />
                     <span className="font-bold w-4 text-center">{game.rating}</span>
@@ -288,19 +305,19 @@ export default function Home() {
           {recommendations.length > 0 ? (
             <ul className="space-y-3">
               {recommendations.map((game) => (
-                <li key={game.name} className="bg-slate-800 text-white p-4 rounded-md">
+                <li key={game.appid} className="bg-slate-800 text-white p-4 rounded-md">
                   <div className="flex justify-between items-center">
                     <span className="font-medium text-lg">{game.name}</span>
                     <div className="flex items-center space-x-2">
                       <button 
-                        onClick={() => handleFeedback(game.name, 'like')}
-                        className={`font-bold w-10 h-10 rounded-full flex items-center justify-center transition-colors ${feedback[game.name] === 'like' ? 'bg-green-500' : 'bg-slate-700 hover:bg-slate-600'}`}
+                        onClick={() => handleFeedback(game.appid, 'like')}
+                        className={`font-bold w-10 h-10 rounded-full flex items-center justify-center transition-colors ${feedback[game.appid] === 'like' ? 'bg-green-500' : 'bg-slate-700 hover:bg-slate-600'}`}
                       >
                         👍
                       </button>
                       <button 
-                        onClick={() => handleFeedback(game.name, 'dislike')}
-                        className={`font-bold w-10 h-10 rounded-full flex items-center justify-center transition-colors ${feedback[game.name] === 'dislike' ? 'bg-red-500' : 'bg-slate-700 hover:bg-slate-600'}`}
+                        onClick={() => handleFeedback(game.appid, 'dislike')}
+                        className={`font-bold w-10 h-10 rounded-full flex items-center justify-center transition-colors ${feedback[game.appid] === 'dislike' ? 'bg-red-500' : 'bg-slate-700 hover:bg-slate-600'}`}
                       >
                         👎
                       </button>

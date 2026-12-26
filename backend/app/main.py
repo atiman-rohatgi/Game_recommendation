@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import numpy as np
 import pandas as pd
 import faiss
+import ast
 import os
 from dotenv import load_dotenv
 from sentence_transformers import SentenceTransformer
@@ -18,7 +19,7 @@ import requests
 
 # --- 1. Pydantic Models ---
 class UserInput(BaseModel):
-    game_titles: list[str] = Field(..., example=["Red Dead Redemption 2", "The Witcher 3: Wild Hunt"])
+    app_ids: list[int] = Field(..., example=[1174180, 292030])  # Steam app IDs
     ratings: list[int] = Field(..., example=[10, 10])
 
 class PlatformInfo(BaseModel):
@@ -30,6 +31,7 @@ class PlatformInfo(BaseModel):
     xbox: bool
 
 class RecommendedGame(BaseModel):
+    appid: int
     name: str
     platforms: PlatformInfo
 
@@ -42,8 +44,14 @@ class ChatInput(BaseModel):
 class ChatResponse(BaseModel):
     answer: str
 
+class SearchResult(BaseModel):
+    appid: int
+    name: str
+    year: str       # year and publisher tell apart games that share a name
+    publisher: str
+
 class SearchResponse(BaseModel):
-    results: list[str]
+    results: list[SearchResult]
 
 # --- 2. Global Object ---
 ml_models = {}
@@ -75,7 +83,8 @@ async def lifespan(app: FastAPI):
         check_artifacts(df_games, ml_models["vectors"], ml_models["faiss_index"])
         df_games['name_cleaned'] = df_games['name'].str.lower().str.strip().str.replace(r'\s+', ' ', regex=True)
         ml_models["df_games"] = df_games
-        ml_models["title_to_index"] = pd.Series(df_games.index, index=df_games['name_cleaned'])
+        # Names aren't unique, so games are looked up by Steam app ID
+        ml_models["appid_to_row"] = {int(appid): row for row, appid in enumerate(df_games['appid'])}
 
         # Load embedding model (needed for semantic search)
         ml_models["embedding_model"] = SentenceTransformer('all-MiniLM-L6-v2')
@@ -111,39 +120,38 @@ app.add_middleware(
 
 # --- 5. Recommendation Logic ---
 NEUTRAL_RATING = 5
-DISLIKE_STRENGTH = 0.5  # "not like this" is a vaguer signal than "like this"
+DISLIKE_STRENGTH = 0.5   # "not like this" is a vaguer signal than "like this"
+MAX_DISLIKE_SHARE = 0.5  # all dislikes together push at most half as hard as the likes pull
 
 def rating_to_weight(rating):
     """Above 5 pulls towards similar games, 5 does nothing, below 5 pushes away at half strength."""
     weight = float(rating - NEUTRAL_RATING)
     return weight if weight > 0 else weight * DISLIKE_STRENGTH
 
-def get_recommendations_from_vector(query_vector, k=5, exclude_titles=None):
+def ratings_to_weights(ratings):
+    """Weight each rating, scaling dislikes down if they would drown out the likes."""
+    weights = np.array([rating_to_weight(r) for r in ratings], dtype="float32")
+    pull = weights[weights > 0].sum()
+    push = -weights[weights < 0].sum()
+    if push > MAX_DISLIKE_SHARE * pull:
+        weights[weights < 0] *= MAX_DISLIKE_SHARE * pull / push
+    return weights
+
+def get_platforms(game):
+    return {p: bool(game[p]) for p in ("windows", "mac", "linux", "ps4", "ps5", "xbox")}
+
+def get_recommendations_from_vector(query_vector, k=5, exclude_rows=()):
     index = ml_models["faiss_index"]
     df = ml_models["df_games"]
     if hasattr(index, 'nprobe'):
         index.nprobe = 10
-    distances, indices = index.search(query_vector, k + (len(exclude_titles) if exclude_titles else 0))
-    
-    recs = []
-    exclude_titles = set(exclude_titles or [])
-    for idx in indices[0]:
-        game_data = df.iloc[idx]
-        if game_data['name_cleaned'] not in exclude_titles:
-            recs.append({
-                "name": game_data['name'],
-                "platforms": {
-                    "windows": bool(game_data['windows']),
-                    "mac": bool(game_data['mac']),
-                    "linux": bool(game_data['linux']),
-                    "ps4": bool(game_data['ps4']),
-                    "ps5": bool(game_data['ps5']),
-                    "xbox": bool(game_data['xbox']),
-                }
-            })
-        if len(recs) >= k:
-            break
-    return recs
+    distances, indices = index.search(query_vector, k + len(exclude_rows))
+
+    rows = [int(row) for row in indices[0] if row not in exclude_rows][:k]
+    return [
+        {"appid": int(game['appid']), "name": game['name'], "platforms": get_platforms(game)}
+        for _, game in df.iloc[rows].iterrows()
+    ]
 
 # --- 6. RAG Chatbot ---
 # Each rag_document is: metadata header -> short summary -> long store-page text.
@@ -261,11 +269,30 @@ def generate_answer(query, context, model="phi3"):
         return "I'm sorry, an error occurred while generating the response."
 
 # --- 7. API Endpoints ---
+def format_publishers(value):
+    """Publishers are stored as text like "['Valve', 'Hidden Path']"."""
+    try:
+        return ", ".join(ast.literal_eval(value))
+    except (ValueError, SyntaxError, TypeError):
+        return ""
+
 @app.get("/search", response_model=SearchResponse)
 def search_games(q: str):
     df = ml_models["df_games"]
-    matches = df[df['name_cleaned'].str.contains(q, case=False, na=False)]
-    return {"results": matches.head(10)['name'].tolist()}
+    query = q.lower().strip()
+    matches = df[df['name_cleaned'].str.contains(query, regex=False, na=False)]
+    # Exact names first, so short names like "Escape" aren't buried under longer ones
+    exact = matches['name_cleaned'] == query
+    matches = pd.concat([matches[exact], matches[~exact]]).head(10)
+    return {"results": [
+        {
+            "appid": int(game['appid']),
+            "name": game['name'],
+            "year": str(game['release_date'])[:4],
+            "publisher": format_publishers(game['publishers']),
+        }
+        for _, game in matches.iterrows()
+    ]}
 
 @app.post("/register", response_model=schemas.User)
 def register_user(user: schemas.UserCreate, db: Session = Depends(database.get_db)):
@@ -287,30 +314,22 @@ def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db:
 def recommend_games_endpoint(user_input: UserInput, current_user: schemas.User = Depends(security.get_current_user)):
     user_id = current_user.id
     vectors = ml_models["vectors"]
-    title_to_index = ml_models["title_to_index"]
+    appid_to_row = ml_models["appid_to_row"]
 
     # If client provided any selections, ALWAYS rebuild profile (overwriting any cached one)
-    provided_new_input = bool(user_input.game_titles) and any(t.strip() for t in user_input.game_titles)
-
-    if provided_new_input:
-        if len(user_input.game_titles) != len(user_input.ratings):
+    if user_input.app_ids:
+        if len(user_input.app_ids) != len(user_input.ratings):
             raise HTTPException(status_code=400, detail="Number of games and ratings must match.")
-        input_vectors = []
-        seeds = []
-        has_liked_game = False
-        for title, rating in zip(user_input.game_titles, user_input.ratings):
-            cleaned_title = title.lower().strip()
-            if cleaned_title in title_to_index:
-                idx = title_to_index[cleaned_title]
-                # ensure scalar index if duplicates exist
-                if isinstance(idx, pd.Series):
-                    idx = idx.iloc[0]
-                input_vectors.append(vectors[int(idx)] * rating_to_weight(rating))
-                seeds.append(cleaned_title)
-                has_liked_game = has_liked_game or rating > NEUTRAL_RATING
-        if not has_liked_game:
+        picks = [
+            (appid_to_row[appid], rating)
+            for appid, rating in zip(user_input.app_ids, user_input.ratings)
+            if appid in appid_to_row
+        ]
+        seeds = [row for row, _ in picks]
+        ratings = [rating for _, rating in picks]
+        if not any(rating > NEUTRAL_RATING for rating in ratings):
             raise HTTPException(status_code=400, detail="Rate at least one game above 5 to get recommendations.")
-        profile = np.mean(np.array(input_vectors, dtype="float32"), axis=0)
+        profile = ratings_to_weights(ratings) @ vectors[seeds]
         norm = np.linalg.norm(profile)
         profile_norm = profile / (norm + 1e-8)
 
@@ -321,7 +340,7 @@ def recommend_games_endpoint(user_input: UserInput, current_user: schemas.User =
         }
 
         query_vector = profile_norm.reshape(1, -1).astype('float32')
-        recs = get_recommendations_from_vector(query_vector, k=5, exclude_titles=seeds)
+        recs = get_recommendations_from_vector(query_vector, k=5, exclude_rows=seeds)
         return {"recommendations": recs}
 
     # If no selections were provided, only then fall back to cached profile (for true re-recommend)
@@ -329,16 +348,16 @@ def recommend_games_endpoint(user_input: UserInput, current_user: schemas.User =
         raise HTTPException(status_code=400, detail="No profile exists yet. Provide games to seed recommendations.")
     profile_data = ml_models["user_profiles"][user_id]
     query_vector = profile_data["vector"].reshape(1, -1).astype('float32')
-    recs = get_recommendations_from_vector(query_vector, k=5, exclude_titles=profile_data["seeds"])
+    recs = get_recommendations_from_vector(query_vector, k=5, exclude_rows=profile_data["seeds"])
     return {"recommendations": recs}
 
 # --- Feedback endpoint ---
 @app.post("/feedback")
-def feedback(game_name: str = Body(...), action: str = Body(...),
+def feedback(app_id: int = Body(...), action: str = Body(...),
              current_user: schemas.User = Depends(security.get_current_user)):
     user_id = current_user.id
     vectors = ml_models["vectors"]
-    title_to_index = ml_models["title_to_index"]
+    appid_to_row = ml_models["appid_to_row"]
 
     if user_id not in ml_models["user_profiles"]:
         raise HTTPException(status_code=400, detail="No profile exists yet. Please get recommendations first.")
@@ -346,10 +365,9 @@ def feedback(game_name: str = Body(...), action: str = Body(...),
     profile_data = ml_models["user_profiles"][user_id]
     profile_vector = profile_data["vector"]
 
-    cleaned_name = game_name.lower().strip()
-    if cleaned_name not in title_to_index:
+    if app_id not in appid_to_row:
         raise HTTPException(status_code=404, detail="Game not found")
-    game_vec = vectors[int(title_to_index[cleaned_name])]
+    game_vec = vectors[appid_to_row[app_id]]
 
     α = 0.1
     β = 0.1
@@ -376,20 +394,9 @@ def handle_chat(chat_input: ChatInput, current_user: schemas.User = Depends(secu
     answer = generate_answer(chat_input.query, context)
     return {"answer": answer}
 
-@app.get("/game-details/{game_name}")
-def get_game_details(game_name: str):
-    df = ml_models["df_games"]
-    cleaned_name = game_name.lower().strip()
-    game_data = df[df['name_cleaned'] == cleaned_name]
-    if game_data.empty:
+@app.get("/game-details/{app_id}")
+def get_game_details(app_id: int):
+    row = ml_models["appid_to_row"].get(app_id)
+    if row is None:
         raise HTTPException(status_code=404, detail="Game not found")
-    game = game_data.iloc[0]
-    platforms = {
-        "windows": bool(game['windows']),
-        "mac": bool(game['mac']),
-        "linux": bool(game['linux']),
-        "ps4": bool(game['ps4']),
-        "ps5": bool(game['ps5']),
-        "xbox": bool(game['xbox']),
-    }
-    return {"platforms": platforms}
+    return {"platforms": get_platforms(ml_models["df_games"].iloc[row])}

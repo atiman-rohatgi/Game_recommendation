@@ -21,12 +21,12 @@ A record of what we found, what we decided and why, including the things we chos
 | E4 | The evaluation script grades the engine against itself | Not now |
 | E5 | Learn from players' likes (hybrid recommender) | Not now |
 | E6 | Get review data covering more games | Not now |
-| E7 | Games are looked up by name instead of ID | Not now |
-| E8 | Strong dislikes can outweigh a mild like | Not now |
-| E9 | Reloading the page sends users to login | Not now |
-| E10 | Tags count too little, publisher and text too much | Approved |
+| E7 | Games are looked up by name instead of ID | Done |
+| E8 | Strong dislikes can outweigh a mild like | Done |
+| E9 | Reloading the page sends users to login | Done |
+| E10 | Tags count too little, publisher and text too much | Done |
 
-E1 to E3 were built on 2026-12-22. Their entries below describe the engine as it was before the repair. Building anything else starts only when the owner says so.
+E1 to E3 were built on 2026-12-22 and E7 to E10 on 2026-12-26. Their entries below describe the app as it was before each repair. Building anything else starts only when the owner says so.
 
 ## Engine findings
 
@@ -84,7 +84,7 @@ Background: the engine doesn't learn from players. Each game is turned into a ve
 
 ### E7. Games are looked up by name instead of ID
 
-**Status:** Not now (owner's decision, 2026-12-22: future repair, after E1 to E3)
+**Status:** Done (2026-12-26)
 
 - **Problem:** the website and backend identify games by name, but names aren't unique. 652 games share a name with at least one other game (316 names).
 - **Cause:** the backend sends only names and platforms, never the Steam app ID, so a name is all the website can send back.
@@ -96,7 +96,7 @@ Background: the engine doesn't learn from players. Each game is turned into a ve
 
 ### E8. Strong dislikes can outweigh a mild like
 
-**Status:** Not now (owner's decision, 2026-12-22: fix later)
+**Status:** Done (2026-12-26)
 
 - **Problem:** a 6 pulls with weight 1, but a 1 pushes with weight 2 even at half strength. If the two games are similar, the dislike wins and the results are unrelated.
 - **Evidence:** Stardew Valley at 6 with Sun Haven at 1 returned Blackwell Unbound and House with Puzzles. With Stardew Valley at 8, the results were mostly related, with one odd one (Mafia).
@@ -104,7 +104,7 @@ Background: the engine doesn't learn from players. Each game is turned into a ve
 
 ### E9. Reloading the page sends users to login
 
-**Status:** Not now (owner's decision, 2026-12-22: fix later)
+**Status:** Done (2026-12-26)
 
 - **Problem:** opening or reloading the home page redirects to the login page, even when a login token is saved in the browser.
 - **Likely cause (not confirmed):** the page checks for the token before the saved one has loaded.
@@ -112,7 +112,7 @@ Background: the engine doesn't learn from players. Each game is turned into a ve
 
 ### E10. Tags count too little, publisher and text too much
 
-**Status:** Approved (2026-12-22), not built. Build it only when the owner says so.
+**Status:** Done (2026-12-26)
 
 - **Current weights:** text 2.5, publisher 2.5, tags 2.0, stats 0.3. Average share of a game's vector before compression:
 
@@ -167,6 +167,16 @@ The margin of error is about 1 percentage point. Common usernames can mix severa
 This confirms that the E1 and E2 rebuild improved the results, which the first test could not show. It only covers 235 mostly popular games, so it says little about the rest of the catalog.
 
 ## Decision log
+
+### 2026-12-26
+
+- Decided that reloading the page should keep clearing the picked games. This is intended, not a bug.
+- The owner approved and started the build of E7, E8, E9 and E10.
+- **E7:** search, recommendations, `/recommend`, `/feedback` and `/game-details` now use Steam app IDs. `/recommend` takes `app_ids` instead of `game_titles`, and `/feedback` takes `app_id` instead of `game_name`. Search lists exact names first, because searching "Escape" showed none of the four games with that name, and shows each game's year and publisher. Special characters in a search no longer cause errors. The AI chat still finds `[bracketed]` games by name.
+- **E8:** all dislikes together can push at most half as hard as the likes pull. In three examples, results stayed close to the liked game up to that point and drifted away beyond it.
+- **E9:** the page now checks the saved login directly, so a reload keeps you signed in. The likely cause was right. An expired login now goes to the login page instead of failing silently.
+- **E10:** publisher weight is 1.0 and text weight is 1.5. The vectors and index were rebuilt. To undo, restore the old weights in `scripts/build_vectors.py` and run it again.
+- Checked through the API and the website with real login code on a temporary database. The PostgreSQL database and the AI chat were not exercised.
 
 ### 2026-12-22
 

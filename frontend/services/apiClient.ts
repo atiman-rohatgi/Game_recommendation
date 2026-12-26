@@ -15,4 +15,12 @@ apiClient.interceptors.request.use((config) => {
   return config;
 });
 
+// Tokens expire after 30 minutes. Clear an expired one so the page asks for a new login.
+apiClient.interceptors.response.use(undefined, (error) => {
+  if (error.response?.status === 401) {
+    useAuthStore.getState().logout();
+  }
+  return Promise.reject(error);
+});
+
 export default apiClient;
