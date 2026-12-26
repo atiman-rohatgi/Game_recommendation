@@ -139,15 +139,14 @@ export default function Home() {
 
   // --- Like/Dislike Feedback ---
   const handleFeedback = async (appid: number, userFeedback: 'like' | 'dislike') => {
-    setFeedback(prev => ({
-      ...prev,
-      [appid]: prev[appid] === userFeedback ? null : userFeedback
-    }));
+    // Clicking the active button again removes the feedback
+    const newFeedback = feedback[appid] === userFeedback ? null : userFeedback;
+    setFeedback(prev => ({ ...prev, [appid]: newFeedback }));
 
     try {
       await apiClient.post('/feedback', {
         app_id: appid,
-        action: userFeedback,
+        action: newFeedback ?? 'clear',
       });
     } catch (error) {
       console.error("Error sending feedback:", error);

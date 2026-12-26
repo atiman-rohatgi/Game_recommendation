@@ -25,8 +25,13 @@ A record of what we found, what we decided and why, including the things we chos
 | E8 | Strong dislikes can outweigh a mild like | Done |
 | E9 | Reloading the page sends users to login | Done |
 | E10 | Tags count too little, publisher and text too much | Done |
+| E11 | Quality is barely considered when ranking | Done |
+| E12 | Likes and dislikes barely change the results | Done |
+| E13 | Mixed tastes get blended into a middle ground | Not now |
 
-E1 to E3 were built on 2026-12-22 and E7 to E10 on 2026-12-26. Their entries below describe the app as it was before each repair. Building anything else starts only when the owner says so.
+**The engine work is closed as of 2026-12-26.** E4, E5, E6 and E13 are kept as future improvements.
+
+E1 to E3 were built on 2026-12-22, and E7 to E12 on 2026-12-26. Their entries below describe the app as it was before each repair. Building anything else starts only when the owner says so.
 
 ## Engine findings
 
@@ -128,6 +133,38 @@ Background: the engine doesn't learn from players. Each game is turned into a ve
 - **Publisher signal is weak:** 77% of games have none, because only the 500 commonest words are kept. Some of those words are "ltd", "inc" and "llc", so unrelated companies can look alike. Matching exact publisher names instead made no measurable difference.
 - **Tried without a clear gain:** matching each liked game separately instead of averaging, and favouring popular games.
 
+### E11. Quality is barely considered when ranking
+
+**Status:** Done (2026-12-26)
+
+- **Problem:** results are ranked only by similarity. About 4% of top-5 results are poorly rated (under 60% positive, after adjusting for few reviews).
+- **Possible fix:** add 0.2 x quality to the similarity score, where quality is the share of positive reviews, pulled towards 70% for games with few reviews. The catalog already has this data and no rebuild is needed.
+- **Evidence:** against the full catalog, the hidden game was in the top 50 for 21.4% of players, up from 18.2% (gain of 3.1 points, give or take 1.4). Poorly rated results fell from 4% to 1%.
+- **Caution:** among the 235 well-known games the gain was only 0.2 points, give or take 0.2. Much of the full-catalog gain comes from preferring better-known games, which this test favours.
+
+### E12. Likes and dislikes barely change the results
+
+**Status:** Done (2026-12-26)
+
+- **Problem:** after disliking the top result and pressing Re-recommend, the same game is still shown 84% of the time. A liked game is always shown again. One like replaces 0.4 of the 5 results on average.
+- **Possible fix:** don't show games again once they are liked or disliked, and raise the feedback step from 0.1 to about 0.3 for likes. Keep dislikes weaker than likes.
+- **Where:** the `/feedback` code and the re-recommend path in `backend/app/main.py`.
+
+### E13. Mixed tastes get blended into a middle ground
+
+**Status:** Not now (owner's decision, 2026-12-26: future improvement)
+
+- **Problem:** Counter Strike 2 with Stardew Valley gives Terraria, PAYDAY 2, Arma 3, Dota 2 and Team Fortress 2, with no farming games.
+- **Idea:** group similar picks and give each group its own share of the results. This gives Counter Strike Source, Fields of Mistria, Insurgency, Littlewood and Rainbow Six Siege.
+- **Evidence against:** it scored the same or slightly worse among 235 games, and clearly worse against the full catalog (13.4% against 18.2%). That test favours famous games, so it may undervalue this idea, but the gain is not proven.
+
+### Tried on 2026-12-26 without a clear gain
+
+- Cleaner tags (no Steam features such as cloud saves, softer vote counts): better alone (16.2% against 13.8%), but only 0.2 points better inside the engine, within the margin of error.
+- Short descriptions only, or the chatbot's text, instead of full descriptions: no difference.
+- Extra variety in results: only 5% of top-5 lists contain two near-identical games.
+- Not tested: a larger text model. The current one cuts off 54% of descriptions, but the text results above suggest a small gain. It would need a download and re-reading every description.
+
 ### How these were found
 
 1. Read the notebooks that build the vectors and the backend code that uses them.
@@ -170,6 +207,12 @@ This confirms that the E1 and E2 rebuild improved the results, which the first t
 
 ### 2026-12-26
 
+- Looked for improvements that don't use other players' data, with tests and an online search (E11 to E13).
+- The owner approved E11 and E12, postponed E13, and closed the engine work.
+- **E11:** the 1,000 most similar games are re-ranked by similarity + 0.2 x quality. In 150 random tests this gave the same top 5 as scoring every game. No rebuild was needed.
+- **E12:** Re-recommend no longer shows games the user has liked or disliked. A like now pulls at 0.3 (was 0.1) and a dislike pushes at 0.15 (was 0.1). All dislikes together are limited to half the pull, as with ratings. Clicking the same button twice now removes the like or dislike; before, it was counted twice.
+- Get Recommendations still starts fresh, so the same picks and ratings always give the same results.
+- Checked E11 and E12 through the API and the website on a temporary database.
 - Decided that reloading the page should keep clearing the picked games. This is intended, not a bug.
 - The owner approved and started the build of E7, E8, E9 and E10.
 - **E7:** search, recommendations, `/recommend`, `/feedback` and `/game-details` now use Steam app IDs. `/recommend` takes `app_ids` instead of `game_titles`, and `/feedback` takes `app_id` instead of `game_name`. Search lists exact names first, because searching "Escape" showed none of the four games with that name, and shows each game's year and publisher. Special characters in a search no longer cause errors. The AI chat still finds `[bracketed]` games by name.

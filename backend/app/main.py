@@ -86,6 +86,8 @@ async def lifespan(app: FastAPI):
         # Names aren't unique, so games are looked up by Steam app ID
         ml_models["appid_to_row"] = {int(appid): row for row, appid in enumerate(df_games['appid'])}
 
+        ml_models["quality"] = get_quality(df_games)
+
         # Load embedding model (needed for semantic search)
         ml_models["embedding_model"] = SentenceTransformer('all-MiniLM-L6-v2')
 
@@ -122,20 +124,44 @@ app.add_middleware(
 NEUTRAL_RATING = 5
 DISLIKE_STRENGTH = 0.5   # "not like this" is a vaguer signal than "like this"
 MAX_DISLIKE_SHARE = 0.5  # all dislikes together push at most half as hard as the likes pull
+FEEDBACK_STRENGTH = 0.3  # pull of one liked recommendation, next to 1.0 for the picked games together
+QUALITY_BOOST = 0.2      # how much good reviews count, next to a similarity of 0 to 1
+CANDIDATES = 1000        # closest games considered before quality is added
 
 def rating_to_weight(rating):
     """Above 5 pulls towards similar games, 5 does nothing, below 5 pushes away at half strength."""
     weight = float(rating - NEUTRAL_RATING)
     return weight if weight > 0 else weight * DISLIKE_STRENGTH
 
-def ratings_to_weights(ratings):
-    """Weight each rating, scaling dislikes down if they would drown out the likes."""
-    weights = np.array([rating_to_weight(r) for r in ratings], dtype="float32")
-    pull = weights[weights > 0].sum()
+def limit_dislikes(weights, base_pull=0.0):
+    """Scale negative weights down if together they would drown out the positive ones."""
+    weights = np.array(weights, dtype="float32")
+    pull = base_pull + weights[weights > 0].sum()
     push = -weights[weights < 0].sum()
     if push > MAX_DISLIKE_SHARE * pull:
         weights[weights < 0] *= MAX_DISLIKE_SHARE * pull / push
     return weights
+
+def normalize(vector):
+    return vector / (np.linalg.norm(vector) + 1e-8)
+
+def profile_vector(profile):
+    """The taste profile from the picked games, adjusted by likes and dislikes on recommendations."""
+    feedback = profile["feedback"]
+    if not feedback:
+        return profile["base"]
+    weights = limit_dislikes(
+        [FEEDBACK_STRENGTH if action == "like" else -FEEDBACK_STRENGTH * DISLIKE_STRENGTH
+         for action in feedback.values()],
+        base_pull=1.0,
+    )
+    return normalize(profile["base"] + weights @ ml_models["vectors"][list(feedback)])
+
+def get_quality(df):
+    """Share of positive reviews (0 to 1), pulled towards 0.7 for games with few reviews."""
+    reviews = df['num_reviews_total'].fillna(0).to_numpy()
+    positive = df['pct_pos_total'].fillna(0).to_numpy() / 100
+    return (positive * reviews + 0.7 * 50) / (reviews + 50)
 
 def get_platforms(game):
     return {p: bool(game[p]) for p in ("windows", "mac", "linux", "ps4", "ps5", "xbox")}
@@ -145,9 +171,12 @@ def get_recommendations_from_vector(query_vector, k=5, exclude_rows=()):
     df = ml_models["df_games"]
     if hasattr(index, 'nprobe'):
         index.nprobe = 10
-    distances, indices = index.search(query_vector, k + len(exclude_rows))
+    distances, indices = index.search(query_vector, min(CANDIDATES, index.ntotal))
 
-    rows = [int(row) for row in indices[0] if row not in exclude_rows][:k]
+    # Vectors are normalized, so similarity = 1 - squared distance / 2
+    scores = 1 - distances[0] / 2 + QUALITY_BOOST * ml_models["quality"][indices[0]]
+    ranked = indices[0][np.argsort(-scores, kind="stable")]
+    rows = [int(row) for row in ranked if row not in exclude_rows][:k]
     return [
         {"appid": int(game['appid']), "name": game['name'], "platforms": get_platforms(game)}
         for _, game in df.iloc[rows].iterrows()
@@ -329,62 +358,45 @@ def recommend_games_endpoint(user_input: UserInput, current_user: schemas.User =
         ratings = [rating for _, rating in picks]
         if not any(rating > NEUTRAL_RATING for rating in ratings):
             raise HTTPException(status_code=400, detail="Rate at least one game above 5 to get recommendations.")
-        profile = ratings_to_weights(ratings) @ vectors[seeds]
-        norm = np.linalg.norm(profile)
-        profile_norm = profile / (norm + 1e-8)
+        weights = limit_dislikes([rating_to_weight(rating) for rating in ratings])
 
         # Overwrite cached profile so feedback (if used) reflects the latest seeds
         ml_models["user_profiles"][user_id] = {
-            "vector": profile_norm,
-            "seeds": seeds
+            "base": normalize(weights @ vectors[seeds]),
+            "seeds": seeds,
+            "feedback": {},  # row -> "like" or "dislike"
         }
-
-        query_vector = profile_norm.reshape(1, -1).astype('float32')
-        recs = get_recommendations_from_vector(query_vector, k=5, exclude_rows=seeds)
-        return {"recommendations": recs}
-
     # If no selections were provided, only then fall back to cached profile (for true re-recommend)
-    if user_id not in ml_models["user_profiles"]:
+    elif user_id not in ml_models["user_profiles"]:
         raise HTTPException(status_code=400, detail="No profile exists yet. Provide games to seed recommendations.")
-    profile_data = ml_models["user_profiles"][user_id]
-    query_vector = profile_data["vector"].reshape(1, -1).astype('float32')
-    recs = get_recommendations_from_vector(query_vector, k=5, exclude_rows=profile_data["seeds"])
+
+    profile = ml_models["user_profiles"][user_id]
+    query_vector = profile_vector(profile).reshape(1, -1).astype('float32')
+    # Never repeat a picked game, or one the user has already liked or disliked
+    seen = {*profile["seeds"], *profile["feedback"]}
+    recs = get_recommendations_from_vector(query_vector, k=5, exclude_rows=seen)
     return {"recommendations": recs}
 
 # --- Feedback endpoint ---
 @app.post("/feedback")
-def feedback(app_id: int = Body(...), action: str = Body(...),
-             current_user: schemas.User = Depends(security.get_current_user)):
+def update_feedback(app_id: int = Body(...), action: str = Body(...),
+                    current_user: schemas.User = Depends(security.get_current_user)):
     user_id = current_user.id
-    vectors = ml_models["vectors"]
-    appid_to_row = ml_models["appid_to_row"]
+    row = ml_models["appid_to_row"].get(app_id)
 
     if user_id not in ml_models["user_profiles"]:
         raise HTTPException(status_code=400, detail="No profile exists yet. Please get recommendations first.")
-
-    profile_data = ml_models["user_profiles"][user_id]
-    profile_vector = profile_data["vector"]
-
-    if app_id not in appid_to_row:
+    if row is None:
         raise HTTPException(status_code=404, detail="Game not found")
-    game_vec = vectors[appid_to_row[app_id]]
 
-    α = 0.1
-    β = 0.1
-
-    if action == "like":
-        profile_vector += α * game_vec
-    elif action == "dislike":
-        profile_vector -= β * game_vec
+    # One answer per game: a new one replaces the old one, and "clear" removes it
+    feedback = ml_models["user_profiles"][user_id]["feedback"]
+    if action in ("like", "dislike"):
+        feedback[row] = action
+    elif action == "clear":
+        feedback.pop(row, None)
     else:
         raise HTTPException(status_code=400, detail="Invalid action")
-
-    norm = np.linalg.norm(profile_vector)
-    if norm > 0:
-        profile_vector = profile_vector / norm
-
-    # Update back in storage
-    ml_models["user_profiles"][user_id]["vector"] = profile_vector
 
     return {"message": "Feedback updated"}
 
